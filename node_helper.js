@@ -1,88 +1,86 @@
 'use strict';
 
-/* Magic Mirror
- * Module: MMM-SystemStats
- *
- * By Benjamin Roesner http://benjaminroesner.com
- * MIT Licensed.
- */
-
 const NodeHelper = require('node_helper');
-var async = require('async');
-var exec = require('child_process').exec;
-var request = require('request');
+const si = require('systeminformation');
+const axios = require('axios');
 
 module.exports = NodeHelper.create({
-  start: function() {
-    //console.log('Starting node helper: ' + this.name);
+  start: function () {
+    console.log('Starting node helper: ' + this.name);
   },
 
-  // Subclass socketNotificationReceived received.
-  socketNotificationReceived: function(notification, payload) {
-    var self = this;
-
+  socketNotificationReceived: function (notification, payload) {
     if (notification === 'CONFIG') {
       this.config = payload;
-      // first call
-      self.getStats();
-      // interval call
-      setInterval(function() {
-        self.getStats();
+      this.getStats();
+      // Clear existing interval if any and set new one
+      if (this.interval) clearInterval(this.interval);
+      this.interval = setInterval(() => {
+        this.getStats();
       }, this.config.updateInterval);
     }
     else if (notification === 'ALERT') {
       this.config = payload.config;
-      // notif syslog
-      //console.log('url : ' + payload.config.baseURLSyslog);
-      request({ url: payload.config.baseURLSyslog + '?type=' + payload.type + '&message=' + encodeURI(payload.message), method: 'GET' }, function(error, response, body) {
-        console.log("notif MMM-syslog with response " + response.statusCode);
+      axios.get(this.config.baseURLSyslog, {
+        params: {
+          type: payload.type,
+          message: payload.message
+        }
+      }).then(response => {
+        console.log("MMM-SystemStats: Syslog notification sent. Response: " + response.status);
+      }).catch(error => {
+        console.error("MMM-SystemStats: Error sending syslog notification:", error.message);
       });
     }
   },
 
-  getStats: function() {
-    var self = this;
+  async getStats() {
+    try {
+      // Fetch system data in parallel
+      const [temp, load, mem, time, fs] = await Promise.all([
+        si.cpuTemperature(),
+        si.currentLoad(),
+        si.mem(),
+        si.time(),
+        si.fsSize()
+      ]);
 
-    var temp_conv = '';
-    switch (this.config.units) {
-    case "imperial":
-        temp_conv = 'awk \'{printf("%.1f°F\\n",(($1*1.8)/1e3)+32)}\'';
-        break;
-    case "metric":
-        temp_conv = 'awk \'{printf("%.1f°C\\n",$1/1e3)}\'';
-        break;
-    case "default":
-    default:
-        // kelvin
-        temp_conv = 'awk \'{printf("%.1f°K\\n",($1/1e3)+273.15)}\'';
-        break;
+      const stats = {};
+
+      // 1. CPU Temperature
+      let temperature = temp.main || 0;
+      if (this.config.units === 'imperial') {
+        temperature = (temperature * 9 / 5) + 32;
+        stats.cpuTemp = temperature.toFixed(1) + '°F';
+      } else {
+        stats.cpuTemp = temperature.toFixed(1) + '°C';
+      }
+
+      // 2. System Load (1 min average)
+      stats.sysLoad = [load.avgLoad.toFixed(2)];
+
+      // 3. RAM Usage (Available %)
+      // Using 'available' instead of 'free' because Linux buffers/cache should count as available memory
+      // The original module expect "percentage of free memory"
+      stats.freeMem = ((mem.available / mem.total) * 100).toFixed(1);
+
+      // 4. Uptime
+      stats.upTime = [time.uptime];
+
+      // 5. Disk Free Space
+      // Find the main partition (usually / or C:)
+      const rootFs = fs.find(f => f.mount === '/' || f.mount === 'C:') || fs[0];
+      if (rootFs) {
+        // Formating like "15.2G" or "45%"
+        const freeGB = (rootFs.available / 1024 / 1024 / 1024).toFixed(1);
+        stats.freeSpace = freeGB + 'GB (' + ((rootFs.available / rootFs.size) * 100).toFixed(0) + '%)';
+      } else {
+        stats.freeSpace = 'N/A';
+      }
+
+      this.sendSocketNotification('STATS', stats);
+    } catch (e) {
+      console.error('MMM-SystemStats Error:', e);
     }
-
-    async.parallel([
-      // get cpu temp
-      async.apply(exec, temp_conv + ' /sys/class/thermal/thermal_zone0/temp'),
-      // get system load
-      async.apply(exec, 'cat /proc/loadavg'),
-      // get free ram in %
-      async.apply(exec, "free | awk '/^Mem:/ {print $4*100/$2}'"),
-      // get uptime
-      async.apply(exec, 'cat /proc/uptime'),
-      // get root free-space
-      async.apply(exec, "df -h|grep /dev/root|awk '{print $4}'"),
-
-    ],
-    function (err, res) {
-      var stats = {};
-      stats.cpuTemp = res[0][0];
-      stats.sysLoad = res[1][0].split(' ');
-      stats.freeMem = res[2][0];
-      stats.upTime = res[3][0].split(' ');
-	  stats.freeSpace = res[4][0];
-      // console.log(stats);
-      self.sendSocketNotification('STATS', stats);
-    });
-  },
-
-  // http://unix.stackexchange.com/questions/69185/getting-cpu-usage-same-every-time/69194#69194
-
+  }
 });
